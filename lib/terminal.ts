@@ -26,7 +26,7 @@ import type {
 import { LinkDetector } from './link-detector';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
-import { CanvasRenderer, DEFAULT_THEME, type IRenderable } from './renderer';
+import { CanvasRenderer, DEFAULT_THEME, type IRenderable, SCROLLBAR_GUTTER } from './renderer';
 import { SelectionManager } from './selection-manager';
 import { TerminalCore } from './terminal-core';
 import type { ILink, ILinkProvider } from './types';
@@ -249,6 +249,21 @@ export class Terminal extends TerminalCore {
         }
         break;
 
+      // Toggling either changes how pixels are produced, not what they should
+      // be, so force one full repaint to resynchronise. The blit in particular
+      // reasons from the previous frame's canvas, and turning it on mid-run
+      // means it has no verified prior state to trust.
+      case 'glyphAtlas':
+      case 'scrollBlit':
+        if (this.renderer) {
+          this.renderer.setGlyphAtlas(this.options.glyphAtlas !== false);
+          this.renderer.setScrollBlit(this.options.scrollBlit !== false);
+          if (this.wasmTerm) {
+            this.renderer.render(this.wasmTerm, true, this.viewportY, this, this.scrollbarOpacity);
+          }
+        }
+        break;
+
       case 'theme':
         if (this.renderer && this.wasmTerm) {
           const incoming = newValue && typeof newValue === 'object' ? newValue : {};
@@ -293,9 +308,10 @@ export class Terminal extends TerminalCore {
     this.renderer.resize(this.cols, this.rows);
 
     const metrics = this.renderer.getMetrics();
-    this.canvas.width = metrics.width * this.cols;
+    // Reserve SCROLLBAR_GUTTER on the right so the scrollbar never overlaps text.
+    this.canvas.width = metrics.width * this.cols + SCROLLBAR_GUTTER;
     this.canvas.height = metrics.height * this.rows;
-    this.canvas.style.width = `${metrics.width * this.cols}px`;
+    this.canvas.style.width = `${metrics.width * this.cols + SCROLLBAR_GUTTER}px`;
     this.canvas.style.height = `${metrics.height * this.rows}px`;
 
     this.updateWasmPixelSize();
@@ -404,6 +420,8 @@ export class Terminal extends TerminalCore {
         cursorStyle: this.options.cursorStyle,
         cursorBlink: this.options.cursorBlink,
         theme: this.options.theme,
+        glyphAtlas: this.options.glyphAtlas,
+        scrollBlit: this.options.scrollBlit,
       });
 
       this.renderer.resize(this.cols, this.rows);
@@ -682,9 +700,10 @@ export class Terminal extends TerminalCore {
       if (this.renderer && this.canvas) {
         this.renderer.resize(cols, rows);
         const metrics = this.renderer.getMetrics();
-        this.canvas.width = metrics.width * cols;
+        // Reserve SCROLLBAR_GUTTER on the right so the scrollbar never overlaps text.
+        this.canvas.width = metrics.width * cols + SCROLLBAR_GUTTER;
         this.canvas.height = metrics.height * rows;
-        this.canvas.style.width = `${metrics.width * cols}px`;
+        this.canvas.style.width = `${metrics.width * cols + SCROLLBAR_GUTTER}px`;
         this.canvas.style.height = `${metrics.height * rows}px`;
         this.updateWasmPixelSize();
         this.renderer.render(this.wasmTerm, true, this.viewportY, this);
