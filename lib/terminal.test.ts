@@ -3130,6 +3130,71 @@ describe('preserveScrollOnWrite option', () => {
     term.dispose();
   });
 
+  test('a scroll animation in flight retargets when scrollback grows', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({
+      cols: 80,
+      rows: 5,
+      scrollback: 50000,
+      preserveScrollOnWrite: true,
+    });
+    term.open(container);
+
+    for (let i = 0; i < 200; i++) term.write(`line ${i}\r\n`);
+
+    // Stand in for a smooth scroll mid-flight. The animation aims at a line of
+    // content, so when the scrollback grows underneath it the target has to
+    // move by the same amount. Without that, the next animation frame measures
+    // its distance from a stale target and drags the viewport backwards — the
+    // jitter you see as a line or two of jumping while reading during output.
+    const t = term as unknown as {
+      targetViewportY: number;
+      scrollAnimationFrame: number | undefined;
+      viewportY: number;
+    };
+    term.scrollLines(-10);
+    t.targetViewportY = term.viewportY + 20;
+    t.scrollAnimationFrame = 1234; // pretend a frame is scheduled
+
+    const savedTarget = t.targetViewportY;
+    const savedViewportY = term.viewportY;
+    const savedScrollback = term.wasmTerm!.getScrollbackLength();
+
+    term.write('extra line\r\n');
+
+    const shift = term.viewportY - savedViewportY;
+    expect(shift).toBeGreaterThan(0);
+    expect(t.targetViewportY).toBe(savedTarget + shift);
+
+    t.scrollAnimationFrame = undefined;
+    term.dispose();
+  });
+
+  test('scrolling directly clears a stale animation target', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 5, scrollback: 50000 });
+    term.open(container);
+    for (let i = 0; i < 200; i++) term.write(`line ${i}\r\n`);
+
+    const t = term as unknown as { targetViewportY: number };
+
+    // Any explicit move supersedes whatever the animation was heading for, so
+    // the target must follow rather than pull the viewport back to it.
+    term.scrollLines(-10);
+    expect(t.targetViewportY).toBe(term.viewportY);
+
+    term.scrollToTop();
+    expect(t.targetViewportY).toBe(term.viewportY);
+
+    term.scrollToBottom();
+    expect(t.targetViewportY).toBe(term.viewportY);
+    expect(term.viewportY).toBe(0);
+
+    term.dispose();
+  });
+
   describe('WASM memory safety', () => {
     let container: HTMLElement | null = null;
 
@@ -3736,5 +3801,418 @@ describe('Write PTY response routing', () => {
 
     ta.free();
     tb.free();
+  });
+});
+
+describe('getScrollbackLines', () => {
+  let container: HTMLElement | null = null;
+
+  beforeEach(() => {
+    if (typeof document !== 'undefined') {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+    }
+  });
+
+  afterEach(() => {
+    if (container?.parentNode) {
+      container.parentNode.removeChild(container);
+      container = null;
+    }
+  });
+
+  // The bulk read hoists the scratch allocation and the palette fetch out of
+  // the per-row path, and re-aims one point struct instead of allocating one
+  // per row. Any mistake there shows up as wrong colours, wrong flags, or rows
+  // offset by one — all of which this catches by requiring the bulk result to
+  // equal the one-at-a-time result cell for cell.
+  test('matches reading the same rows one at a time', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 40, rows: 5, scrollback: 5000 });
+    term.open(container);
+
+    // Vary colour, palette index and attributes per row so a hoisted palette
+    // or a stale style buffer cannot pass by accident.
+    for (let i = 0; i < 120; i++) {
+      const fg = 30 + (i % 8);
+      const idx = i % 256;
+      term.write(
+        `row ${i} \x1b[${fg}mbasic\x1b[0m \x1b[38;5;${idx}mpal\x1b[0m ` +
+          `\x1b[1;4;38;2;${i % 256};10;200mtrue\x1b[0m\r\n`
+      );
+    }
+
+    const wasm = term.wasmTerm as unknown as {
+      getScrollbackLines(start: number, count: number): unknown[];
+      getScrollbackLine(offset: number): unknown;
+    };
+
+    const start = 10;
+    const count = 30;
+    const bulk = wasm.getScrollbackLines(start, count);
+    expect(bulk.length).toBe(count);
+    for (let i = 0; i < count; i++) {
+      expect(bulk[i]).toEqual(wasm.getScrollbackLine(start + i) as never);
+    }
+
+    term.dispose();
+  });
+
+  test('handles empty and out-of-range runs like the single-row read', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 20, rows: 4, scrollback: 500 });
+    term.open(container);
+    for (let i = 0; i < 30; i++) term.write(`line ${i}\r\n`);
+
+    const wasm = term.wasmTerm as unknown as {
+      getScrollbackLines(start: number, count: number): unknown[];
+      getScrollbackLine(offset: number): unknown;
+      getScrollbackLength(): number;
+    };
+
+    expect(wasm.getScrollbackLines(0, 0)).toEqual([]);
+    expect(wasm.getScrollbackLines(0, -5)).toEqual([]);
+
+    // Straddling the end must agree with the single reads, nulls included.
+    const len = wasm.getScrollbackLength();
+    const bulk = wasm.getScrollbackLines(len - 2, 5);
+    expect(bulk.length).toBe(5);
+    for (let i = 0; i < 5; i++) {
+      expect(bulk[i]).toEqual(wasm.getScrollbackLine(len - 2 + i) as never);
+    }
+
+    term.dispose();
+  });
+});
+
+describe('wrapped URL detection', () => {
+  let container: HTMLElement | null = null;
+
+  beforeEach(() => {
+    if (typeof document !== 'undefined') {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+    }
+  });
+
+  afterEach(() => {
+    if (container?.parentNode) {
+      container.parentNode.removeChild(container);
+      container = null;
+    }
+  });
+
+  // A URL longer than the terminal is wide soft-wraps across rows. Scanning one
+  // row at a time found a URL truncated at exactly the terminal width, which
+  // still looked clickable and often still resolved, just to somewhere other
+  // than intended. Continuation rows started mid-query-string and matched
+  // nothing, so the back half of the link was dead.
+  test('a soft-wrapped URL is found whole from either row', async () => {
+    if (!container) return;
+
+    const url =
+      'http://localhost:8777/harness/?cast=/harness/fixtures/synthetic.cast' +
+      '&repro=drag&loop=0&lockat=20&profile=1&pipeline=raf&preserve=1';
+    expect(url.length).toBeGreaterThan(80);
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 10, scrollback: 100 });
+    term.open(container);
+    term.write(`${url}\r\n`);
+
+    const detector = (term as unknown as {
+      linkDetector: { getLinkAt(col: number, row: number): Promise<{ text: string } | undefined> };
+    }).linkDetector;
+
+    // Row 1 is the continuation; row 0 is where the URL starts.
+    const onFirstRow = await detector.getLinkAt(10, 0);
+    const onSecondRow = await detector.getLinkAt(10, 1);
+
+    expect(onFirstRow?.text).toBe(url);
+    expect(onSecondRow?.text).toBe(url);
+
+    term.dispose();
+  });
+
+  test('an unwrapped URL still stops at its own line', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 10, scrollback: 100 });
+    term.open(container);
+    // Two short URLs on separate hard-wrapped lines must not be joined.
+    term.write('http://example.com/one\r\nhttp://example.com/two\r\n');
+
+    const detector = (term as unknown as {
+      linkDetector: { getLinkAt(col: number, row: number): Promise<{ text: string } | undefined> };
+    }).linkDetector;
+
+    expect((await detector.getLinkAt(5, 0))?.text).toBe('http://example.com/one');
+    expect((await detector.getLinkAt(5, 1))?.text).toBe('http://example.com/two');
+
+    term.dispose();
+  });
+});
+
+describe('hover refresh when content moves', () => {
+  let container: HTMLElement | null = null;
+
+  beforeEach(() => {
+    if (typeof document !== 'undefined') {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+    }
+  });
+
+  afterEach(() => {
+    if (container?.parentNode) {
+      container.parentNode.removeChild(container);
+      container = null;
+    }
+  });
+
+  // Hover was only ever recomputed on mousemove, so scrolling with the mouse
+  // held still left the link underline drawn over whatever scrolled into that
+  // spot. Streaming output at the bottom does the same without viewportY
+  // changing at all, so both signals have to invalidate the hover.
+  test('re-resolves on scroll and on new output, but not when nothing moved', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 40, rows: 6, scrollback: 500 });
+    term.open(container);
+    for (let i = 0; i < 40; i++) term.write(`line ${i} http://example.com/${i}\r\n`);
+
+    const t = term as unknown as {
+      lastPointer?: { clientX: number; clientY: number };
+      currentHoveredLink?: unknown;
+      hoverResolvedAgainst: string;
+      hoverViewKey(): string;
+      refreshHoverForMovedContent(): void;
+      processMouseMove(e: MouseEvent): void;
+    };
+
+    let resolves = 0;
+    const original = t.processMouseMove.bind(t);
+    t.processMouseMove = (e: MouseEvent) => {
+      resolves++;
+      original(e);
+    };
+
+    // A pointer resting on the terminal, over a link.
+    t.lastPointer = { clientX: 5, clientY: 5 };
+    t.currentHoveredLink = { text: 'http://example.com/0' };
+    t.hoverResolvedAgainst = t.hoverViewKey();
+
+    // Nothing has moved, so there is nothing to redo.
+    t.refreshHoverForMovedContent();
+    expect(resolves).toBe(0);
+
+    // Scrolling moves different rows under the same pointer.
+    term.scrollLines(-5);
+    t.refreshHoverForMovedContent();
+    expect(resolves).toBe(1);
+
+    // And again only if something changed since.
+    t.refreshHoverForMovedContent();
+    expect(resolves).toBe(1);
+
+    // Output at the bottom moves content without changing viewportY.
+    t.hoverResolvedAgainst = t.hoverViewKey();
+    term.write('more output\r\n');
+    t.refreshHoverForMovedContent();
+    expect(resolves).toBe(2);
+
+    // Drive it the way the terminal actually does, through the render loop, so
+    // this fails if the call site there is ever dropped rather than only if the
+    // method disappears.
+    t.hoverResolvedAgainst = t.hoverViewKey();
+    term.scrollLines(-3);
+    (term as unknown as { renderTick(): void }).renderTick();
+    expect(resolves).toBe(3);
+
+    term.dispose();
+  });
+
+  test('does nothing when no link is hovered', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 40, rows: 6, scrollback: 500 });
+    term.open(container);
+    for (let i = 0; i < 40; i++) term.write(`line ${i}\r\n`);
+
+    const t = term as unknown as {
+      lastPointer?: { clientX: number; clientY: number };
+      hoverResolvedAgainst: string;
+      hoverViewKey(): string;
+      refreshHoverForMovedContent(): void;
+      processMouseMove(e: MouseEvent): void;
+    };
+
+    let resolves = 0;
+    const original = t.processMouseMove.bind(t);
+    t.processMouseMove = (e: MouseEvent) => {
+      resolves++;
+      original(e);
+    };
+
+    // Pointer present, but nothing under it. Scrolling must not start doing
+    // hover work on every frame just because the view moved.
+    t.lastPointer = { clientX: 5, clientY: 5 };
+    t.hoverResolvedAgainst = t.hoverViewKey();
+    term.scrollLines(-5);
+    t.refreshHoverForMovedContent();
+    expect(resolves).toBe(0);
+
+    term.dispose();
+  });
+});
+
+describe('hovered link highlight tracks the content', () => {
+  let container: HTMLElement | null = null;
+
+  beforeEach(() => {
+    if (typeof document !== 'undefined') {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+    }
+  });
+
+  afterEach(() => {
+    if (container?.parentNode) {
+      container.parentNode.removeChild(container);
+      container = null;
+    }
+  });
+
+  // The highlight is stored in viewport coordinates derived from viewportY and
+  // the scrollback length. It used to be recomputed only when the hovered link
+  // itself changed, so scrolling or new output left it pinned to a screen row
+  // while the text moved out from under it. On a wrapped link that showed up as
+  // one of its two rows staying lit after the link had moved on.
+  test('the underline follows a wrapped link when the view scrolls', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 6, scrollback: 200 });
+    term.open(container);
+
+    const url = `http://example.com/${'a'.repeat(90)}`; // 109 chars, wraps at 80
+
+    // Four filler rows, the link on absolute rows 4 and 5, then enough after it
+    // to push everything into scrollback.
+    for (let i = 0; i < 4; i++) term.write(`filler ${i}\r\n`);
+    term.write(`${url}\r\n`);
+    for (let i = 0; i < 8; i++) term.write(`tail ${i}\r\n`);
+
+    const t = term as unknown as {
+      renderer: {
+        charHeight: number;
+        hoveredLinkRange: { startX: number; startY: number; endX: number; endY: number } | null;
+      };
+      currentHoveredLink?: { text: string };
+      processMouseMove(e: MouseEvent): void;
+      renderTick(): void;
+    };
+
+    // Scroll back so the link is on screen with a row to spare below it, then
+    // find which row it landed on rather than deriving it. Point at its *last*
+    // row: scrolling up moves content down, so one more line of scroll leaves
+    // this same spot on the link rather than on its neighbour.
+    term.scrollLines(-6);
+
+    const rowCentre = (row: number) => row * t.renderer.charHeight + t.renderer.charHeight / 2;
+    let before: { startX: number; startY: number; endX: number; endY: number } | null = null;
+    for (let row = 0; row < 5; row++) {
+      t.processMouseMove({ clientX: 20, clientY: rowCentre(row) } as MouseEvent);
+      await new Promise((r) => setTimeout(r, 20));
+      const range = t.renderer.hoveredLinkRange;
+      if (t.currentHoveredLink?.text === url && range && range.endY === row) {
+        before = { ...range };
+        break;
+      }
+    }
+
+    expect(before).not.toBeNull();
+    expect(before!.endY).toBe(before!.startY + 1); // spans two rows
+
+    // Scroll without writing. No write means the link cache is not invalidated,
+    // so the same link object comes back and only the viewport coordinates
+    // should differ. That is the case the old code got wrong.
+    term.scrollLines(-1);
+    t.renderTick();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const after = t.renderer.hoveredLinkRange;
+    expect(after).not.toBeNull();
+    expect(after!.startY).toBe(before!.startY + 1);
+    expect(after!.endY).toBe(before!.endY + 1);
+
+    term.dispose();
+  });
+});
+
+describe('hover clears when the window loses focus', () => {
+  let container: HTMLElement | null = null;
+
+  beforeEach(() => {
+    if (typeof document !== 'undefined') {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+    }
+  });
+
+  afterEach(() => {
+    if (container?.parentNode) {
+      container.parentNode.removeChild(container);
+      container = null;
+    }
+  });
+
+  // Opening a link switches to the browser without firing mouseleave, so the
+  // hover stayed set with the pointer no longer over anything, and
+  // refreshHoverForMovedContent would keep re-resolving it from that position.
+  test('blur tears down the hover and stops it being re-resolved', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 6, scrollback: 200 });
+    term.open(container);
+
+    const url = `http://example.com/${'a'.repeat(90)}`;
+    for (let i = 0; i < 4; i++) term.write(`filler ${i}\r\n`);
+    term.write(`${url}\r\n`);
+    for (let i = 0; i < 8; i++) term.write(`tail ${i}\r\n`);
+
+    const t = term as unknown as {
+      renderer: { charHeight: number; hoveredLinkRange: unknown };
+      currentHoveredLink?: { text: string };
+      lastPointer?: { clientX: number; clientY: number };
+      processMouseMove(e: MouseEvent): void;
+      renderTick(): void;
+    };
+
+    term.scrollLines(-6);
+    let hovered = false;
+    for (let row = 0; row < 5 && !hovered; row++) {
+      t.processMouseMove({ clientX: 20, clientY: row * t.renderer.charHeight + 7 } as MouseEvent);
+      await new Promise((r) => setTimeout(r, 20));
+      hovered = t.currentHoveredLink?.text === url;
+    }
+    expect(hovered).toBe(true);
+    expect(t.renderer.hoveredLinkRange).not.toBeNull();
+
+    // Switching away from the app.
+    window.dispatchEvent(new Event('blur'));
+
+    expect(t.currentHoveredLink).toBeUndefined();
+    expect(t.renderer.hoveredLinkRange).toBeNull();
+    expect(t.lastPointer).toBeUndefined();
+
+    // And it must not come back on its own while the window is still away.
+    term.scrollLines(-1);
+    t.renderTick();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.currentHoveredLink).toBeUndefined();
+    expect(t.renderer.hoveredLinkRange).toBeNull();
+
+    term.dispose();
   });
 });
