@@ -292,6 +292,12 @@ export class GhosttyTerminal {
   /** Cell pool for zero-allocation rendering */
   private cellPool: GhosttyCell[] = [];
 
+  // Shared per-generation viewport fetch. contentGeneration advances on write
+  // and resize; anything else leaves the screen as it was.
+  private contentGeneration = 0;
+  private viewportLinesCache: (GhosttyCell[] | null)[] | null = null;
+  private viewportLinesGeneration = -1;
+
   /**
    * Cell pixel dimensions last pushed to the WASM terminal via
    * ghostty_terminal_resize. Zero means "unknown / disabled" — kitty
@@ -646,6 +652,7 @@ export class GhosttyTerminal {
   // ==========================================================================
 
   write(data: string | Uint8Array): void {
+    this.contentGeneration++;
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
     const ptr = this.exports.ghostty_wasm_alloc_u8_array(bytes.length);
     new Uint8Array(this.memory.buffer).set(bytes, ptr);
@@ -655,6 +662,7 @@ export class GhosttyTerminal {
 
   resize(cols: number, rows: number): void {
     if (cols === this._cols && rows === this._rows) return;
+    this.contentGeneration++;
     this._cols = cols;
     this._rows = rows;
     this.exports.ghostty_terminal_resize(
@@ -1184,10 +1192,20 @@ export class GhosttyTerminal {
     const rawPtr = this.exports.ghostty_wasm_alloc_u8_array(8);
     const wrapPtr = this.exports.ghostty_wasm_alloc_u8();
     const stylePtr = this.exports.ghostty_wasm_alloc_u8_array(STYLE_SIZE);
-    new DataView(this.memory.buffer).setUint32(stylePtr, STYLE_SIZE, true);
+    // Hoisted for the whole walk. Rebuilding a view per field read cost six
+    // typed-array allocations per cell; the heap only detaches if WASM memory
+    // grows, and nothing in this walk allocates.
+    const dv = this.dv;
+    const u8v = this.u8v;
+    dv.setUint32(stylePtr, STYLE_SIZE, true);
     // Per-cell RAW + WIDE scratch. Cells are 8 bytes (u64); the WIDE
     // enum is a 4-byte int.
     const cellRawPtr = this.exports.ghostty_wasm_alloc_u8_array(8);
+    // Same three-field batch the scrollback path uses. Only width and the
+    // hyperlink flag are read here — the codepoint comes from the row-cells
+    // API — but reading an extra field costs nothing next to a second
+    // crossing, and sharing the helper keeps one definition of the layout.
+    const batch = this.allocCellFieldBatch();
     const widePtr = this.exports.ghostty_wasm_alloc_u8_array(4);
     // Populate the row meta caches as a side effect — saves a redundant
     // iterator walk if the renderer also calls isRowDirty() / isRowWrapped()
@@ -1202,12 +1220,12 @@ export class GhosttyTerminal {
       ) {
         // Capture per-row dirty + wrap for the caches.
         this.exports.ghostty_render_state_row_get(this.rowIter, RenderStateRowData.DIRTY, dirtyPtr);
-        dirtyCache[row] = new DataView(this.memory.buffer).getUint8(dirtyPtr) !== 0;
+        dirtyCache[row] = dv.getUint8(dirtyPtr) !== 0;
 
         this.exports.ghostty_render_state_row_get(this.rowIter, RenderStateRowData.RAW, rawPtr);
-        const rowU64 = new DataView(this.memory.buffer).getBigUint64(rawPtr, true);
+        const rowU64 = dv.getBigUint64(rawPtr, true);
         this.exports.ghostty_row_get(rowU64, RowData.WRAP_CONTINUATION, wrapPtr);
-        wrapCache[row] = new DataView(this.memory.buffer).getUint8(wrapPtr) !== 0;
+        wrapCache[row] = dv.getUint8(wrapPtr) !== 0;
 
         // Bind rowCells to this row.
         this.populateHandle(
@@ -1235,7 +1253,7 @@ export class GhosttyTerminal {
             RowCellsData.GRAPHEMES_LEN,
             u32Ptr
           );
-          const memView = new DataView(this.memory.buffer);
+          const memView = dv;
           const graphemeLen = memView.getUint32(u32Ptr, true);
           cell.grapheme_len = graphemeLen > 0 ? graphemeLen - 1 : 0;
 
@@ -1248,7 +1266,7 @@ export class GhosttyTerminal {
               RowCellsData.GRAPHEMES_BUF,
               u32Ptr
             );
-            cell.codepoint = new DataView(this.memory.buffer).getUint32(u32Ptr, true);
+            cell.codepoint = dv.getUint32(u32Ptr, true);
           } else {
             cell.codepoint = 0;
           }
@@ -1274,10 +1292,9 @@ export class GhosttyTerminal {
               rgbPtr
             ) === 0
           ) {
-            const u8 = new Uint8Array(this.memory.buffer, rgbPtr, 3);
-            cell.fg_r = u8[0]!;
-            cell.fg_g = u8[1]!;
-            cell.fg_b = u8[2]!;
+            cell.fg_r = u8v[rgbPtr + 0]!;
+            cell.fg_g = u8v[rgbPtr + 1]!;
+            cell.fg_b = u8v[rgbPtr + 2]!;
             cell.fgIsDefault = false;
           }
           if (
@@ -1287,10 +1304,9 @@ export class GhosttyTerminal {
               rgbPtr
             ) === 0
           ) {
-            const u8 = new Uint8Array(this.memory.buffer, rgbPtr, 3);
-            cell.bg_r = u8[0]!;
-            cell.bg_g = u8[1]!;
-            cell.bg_b = u8[2]!;
+            cell.bg_r = u8v[rgbPtr + 0]!;
+            cell.bg_g = u8v[rgbPtr + 1]!;
+            cell.bg_b = u8v[rgbPtr + 2]!;
             cell.bgIsDefault = false;
           }
 
@@ -1303,19 +1319,18 @@ export class GhosttyTerminal {
             stylePtr
           );
           {
-            const u8 = new Uint8Array(this.memory.buffer, stylePtr, STYLE_SIZE);
             let f = 0;
-            if (u8[56]) f |= CellFlags.BOLD;
-            if (u8[57]) f |= CellFlags.ITALIC;
-            if (u8[58]) f |= CellFlags.FAINT;
-            if (u8[59]) f |= CellFlags.BLINK;
-            if (u8[60]) f |= CellFlags.INVERSE;
-            if (u8[61]) f |= CellFlags.INVISIBLE;
-            if (u8[62]) f |= CellFlags.STRIKETHROUGH;
-            // u8[63] is `overline` — coder's CellFlags doesn't model it.
+            if (u8v[stylePtr + 56]) f |= CellFlags.BOLD;
+            if (u8v[stylePtr + 57]) f |= CellFlags.ITALIC;
+            if (u8v[stylePtr + 58]) f |= CellFlags.FAINT;
+            if (u8v[stylePtr + 59]) f |= CellFlags.BLINK;
+            if (u8v[stylePtr + 60]) f |= CellFlags.INVERSE;
+            if (u8v[stylePtr + 61]) f |= CellFlags.INVISIBLE;
+            if (u8v[stylePtr + 62]) f |= CellFlags.STRIKETHROUGH;
+            // u8v[stylePtr + 63] is `overline` — coder's CellFlags doesn't model it.
             // Underline at offset 64 is an i32 enum (NONE/SINGLE/DOUBLE/
             // CURLY/DOTTED/DASHED); collapse any non-zero to a single flag.
-            if (new DataView(this.memory.buffer).getInt32(stylePtr + 64, true) !== 0) {
+            if (dv.getInt32(stylePtr + 64, true) !== 0) {
               f |= CellFlags.UNDERLINE;
             }
             cell.flags = f;
@@ -1332,9 +1347,15 @@ export class GhosttyTerminal {
             RowCellsData.RAW,
             cellRawPtr
           );
-          const cellU64 = new DataView(this.memory.buffer).getBigUint64(cellRawPtr, true);
-          this.exports.ghostty_cell_get(cellU64, CellData.WIDE, widePtr);
-          const wide = new DataView(this.memory.buffer).getUint32(widePtr, true);
+          const cellU64 = dv.getBigUint64(cellRawPtr, true);
+          this.exports.ghostty_cell_get_multi(
+            cellU64,
+            3,
+            batch.batchKeysPtr,
+            batch.batchValsPtr,
+            batch.batchWrittenPtr
+          );
+          const wide = dv.getUint32(batch.batchOutPtr + 4, true);
           cell.width =
             wide === CellWide.WIDE
               ? 2
@@ -1350,8 +1371,7 @@ export class GhosttyTerminal {
           // "the *same* hyperlink instance," with link-detector
           // identifying actual links via URI + position range. We
           // preserve that contract here.
-          this.exports.ghostty_cell_get(cellU64, CellData.HAS_HYPERLINK, widePtr);
-          cell.hyperlink_id = new DataView(this.memory.buffer).getUint8(widePtr) !== 0 ? 1 : 0;
+          cell.hyperlink_id = dv.getUint8(batch.batchOutPtr + 8) !== 0 ? 1 : 0;
 
           col++;
         }
@@ -1365,6 +1385,10 @@ export class GhosttyTerminal {
       this.exports.ghostty_wasm_free_u8(wrapPtr);
       this.exports.ghostty_wasm_free_u8_array(stylePtr, STYLE_SIZE);
       this.exports.ghostty_wasm_free_u8_array(cellRawPtr, 8);
+      this.exports.ghostty_wasm_free_u8_array(batch.batchWrittenPtr, 4);
+      this.exports.ghostty_wasm_free_u8_array(batch.batchValsPtr, 12);
+      this.exports.ghostty_wasm_free_u8_array(batch.batchKeysPtr, 12);
+      this.exports.ghostty_wasm_free_u8_array(batch.batchOutPtr, 12);
       this.exports.ghostty_wasm_free_u8_array(widePtr, 4);
     }
 
@@ -1424,6 +1448,45 @@ export class GhosttyTerminal {
     const start = y * this._cols;
     // Return deep copies to avoid cell pool reference issues
     return viewport.slice(start, start + this._cols).map((cell) => ({ ...cell }));
+  }
+
+  /**
+   * Get every screen row in one pass.
+   *
+   * getLine() walks the whole viewport to return a single row, so fetching
+   * rows one at a time costs O(rows^2 * cols) WASM crossings per frame. A
+   * renderer that touches more than one row should use this instead: it walks
+   * the viewport once and slices, making the same work O(rows * cols).
+   *
+   * Cells are copied out of the pool for the same reason getLine() copies —
+   * the pool is reused by the next getViewport() call, so returning
+   * references would alias whatever is fetched next.
+   */
+  getViewportLines(): (GhosttyCell[] | null)[] {
+    // Three separate callers each want the screen every frame: the renderer
+    // painting it, the hover hit-test reading one cell's hyperlink id, and the
+    // buffer API behind link detection. Each kept its own cache and so each
+    // did its own bulk fetch — around 2.3 walks a frame during a drag, which
+    // was most of the frame. They can share one, because the screen only
+    // changes when something writes to the terminal or it resizes.
+    if (this.viewportLinesGeneration === this.contentGeneration && this.viewportLinesCache) {
+      return this.viewportLinesCache;
+    }
+    const lines = this.readViewportLines();
+    this.viewportLinesCache = lines;
+    this.viewportLinesGeneration = this.contentGeneration;
+    return lines;
+  }
+
+  private readViewportLines(): (GhosttyCell[] | null)[] {
+    this.update();
+    const viewport = this.getViewport();
+    const lines = new Array<GhosttyCell[] | null>(this._rows);
+    for (let y = 0; y < this._rows; y++) {
+      const start = y * this._cols;
+      lines[y] = viewport.slice(start, start + this._cols).map((cell) => ({ ...cell }));
+    }
+    return lines;
   }
 
   /** For compatibility with old API */
@@ -1500,6 +1563,19 @@ export class GhosttyTerminal {
   }
 
   /**
+   * Read a contiguous run of scrollback rows in one pass.
+   *
+   * Each getScrollbackLine() call allocates seven WASM scratch buffers and
+   * re-fetches the entire 256-colour palette before reading a single row. A
+   * renderer showing scrollback needs a run of adjacent rows every frame, so
+   * fetching them one at a time paid that setup forty-odd times a frame. This
+   * pays it once. Same trade as getViewportLines() for the screen.
+   */
+  getScrollbackLines(startOffset: number, count: number): (GhosttyCell[] | null)[] {
+    return this.readGridLines(PointTag.HISTORY, startOffset, count);
+  }
+
+  /**
    * Get the hyperlink URI for a cell at the given position in the active
    * viewport. Returns null when no hyperlink is attached.
    */
@@ -1533,56 +1609,181 @@ export class GhosttyTerminal {
   // free.
   // ==========================================================================
 
-  private readGridLine(tag: PointTag, y: number): GhosttyCell[] | null {
-    const pointPtr = this.allocPoint(tag, 0, y);
+  /**
+   * Scratch buffers plus the resolved palette, shared across a run of grid
+   * reads.
+   *
+   * readGridLine() used to allocate all of this, fetch the whole 256-colour
+   * palette, and free it again on every call. Painting scrollback did that
+   * once per visible row — around forty times a frame — so the setup
+   * dominated the cell reads it existed to serve.
+   *
+   * A grid ref is invalidated by any terminal mutation, so a run has to stay
+   * within one synchronous stretch with no writes in the middle. Every caller
+   * already satisfies that.
+   */
+  private acquireGridScratch(): {
+    pointPtr: number;
+    refPtr: number;
+    palettePtr: number;
+    palette: Uint8Array | null;
+    cellPtr: number;
+    u32Ptr: number;
+    widePtr: number;
+    stylePtr: number;
+    batchKeysPtr: number;
+    batchValsPtr: number;
+    batchOutPtr: number;
+    batchWrittenPtr: number;
+  } {
+    const PAL_SIZE = 768;
+    const STYLE_SIZE = 72;
+    const pointPtr = this.allocPoint(PointTag.ACTIVE, 0, 0);
     const refPtr = this.exports.ghostty_wasm_alloc_u8_array(12);
-    new DataView(this.memory.buffer).setUint32(refPtr, 12, true); // size field
-    try {
-      if (this.exports.ghostty_terminal_grid_ref(this.handle, pointPtr, refPtr) !== 0) {
-        return null;
-      }
+    const palettePtr = this.exports.ghostty_wasm_alloc_u8_array(PAL_SIZE);
+    const palOk =
+      this.exports.ghostty_terminal_get(this.handle, TerminalData.COLOR_PALETTE, palettePtr) === 0;
+    const palette = palOk
+      ? new Uint8Array(this.memory.buffer, palettePtr, PAL_SIZE).slice()
+      : null;
+    return {
+      pointPtr,
+      refPtr,
+      palettePtr,
+      palette,
+      cellPtr: this.exports.ghostty_wasm_alloc_u8_array(8),
+      u32Ptr: this.exports.ghostty_wasm_alloc_u8_array(4),
+      widePtr: this.exports.ghostty_wasm_alloc_u8_array(4),
+      stylePtr: this.exports.ghostty_wasm_alloc_u8_array(STYLE_SIZE),
+      ...this.allocCellFieldBatch(),
+    };
+  }
 
-      // Pre-fetch the terminal's effective palette (256 RGB triples =
-      // 768 bytes) so we can resolve PALETTE-tagged style colors per
-      // cell without a round-trip per resolution. Cells with style
-      // colors of tag NONE leave fg_r/g/b at 0; the renderer's
-      // isDefaultFg path treats that as "use theme default."
-      const PAL_SIZE = 768;
-      const palettePtr = this.exports.ghostty_wasm_alloc_u8_array(PAL_SIZE);
-      const palOk =
-        this.exports.ghostty_terminal_get(this.handle, TerminalData.COLOR_PALETTE, palettePtr) ===
-        0;
-      const palette = palOk
-        ? new Uint8Array(this.memory.buffer, palettePtr, PAL_SIZE).slice()
-        : null;
+  /**
+   * Argument arrays for ghostty_cell_get_multi, built once per run.
+   *
+   * Every cell needs its codepoint, width and hyperlink flag. Fetched one key
+   * at a time that is three WASM crossings per cell, so a 81x40 viewport pays
+   * around ten thousand of them a frame just for these three fields. The keys
+   * and the output pointers never change, so they are set up once and only the
+   * cell value differs per call.
+   */
+  private allocCellFieldBatch(): {
+    batchKeysPtr: number;
+    batchValsPtr: number;
+    batchOutPtr: number;
+    batchWrittenPtr: number;
+  } {
+    const batchOutPtr = this.exports.ghostty_wasm_alloc_u8_array(12);
+    const batchKeysPtr = this.exports.ghostty_wasm_alloc_u8_array(12);
+    const batchValsPtr = this.exports.ghostty_wasm_alloc_u8_array(12);
+    const batchWrittenPtr = this.exports.ghostty_wasm_alloc_u8_array(4);
+
+    const view = new DataView(this.memory.buffer);
+    // Keys, in the order the per-cell reads expect them back out.
+    view.setInt32(batchKeysPtr + 0, CellData.CODEPOINT, true);
+    view.setInt32(batchKeysPtr + 4, CellData.WIDE, true);
+    view.setInt32(batchKeysPtr + 8, CellData.HAS_HYPERLINK, true);
+    // Each key writes into its own slot of batchOutPtr. wasm32 pointers are
+    // 32-bit, so the values array is three u32s.
+    view.setUint32(batchValsPtr + 0, batchOutPtr + 0, true);
+    view.setUint32(batchValsPtr + 4, batchOutPtr + 4, true);
+    view.setUint32(batchValsPtr + 8, batchOutPtr + 8, true);
+
+    return { batchKeysPtr, batchValsPtr, batchOutPtr, batchWrittenPtr };
+  }
+
+  private releaseGridScratch(s: ReturnType<GhosttyTerminal['acquireGridScratch']>): void {
+    this.exports.ghostty_wasm_free_u8_array(s.batchWrittenPtr, 4);
+    this.exports.ghostty_wasm_free_u8_array(s.batchValsPtr, 12);
+    this.exports.ghostty_wasm_free_u8_array(s.batchKeysPtr, 12);
+    this.exports.ghostty_wasm_free_u8_array(s.batchOutPtr, 12);
+    this.exports.ghostty_wasm_free_u8_array(s.stylePtr, 72);
+    this.exports.ghostty_wasm_free_u8_array(s.widePtr, 4);
+    this.exports.ghostty_wasm_free_u8_array(s.u32Ptr, 4);
+    this.exports.ghostty_wasm_free_u8_array(s.cellPtr, 8);
+    this.exports.ghostty_wasm_free_u8_array(s.palettePtr, 768);
+    this.exports.ghostty_wasm_free_u8_array(s.refPtr, 12);
+    this.exports.ghostty_wasm_free_u8_array(s.pointPtr, 24);
+  }
+
+  private readGridLine(tag: PointTag, y: number): GhosttyCell[] | null {
+    const scratch = this.acquireGridScratch();
+    try {
+      return this.readGridLineWith(scratch, tag, y);
+    } finally {
+      this.releaseGridScratch(scratch);
+    }
+  }
+
+  /**
+   * Read a contiguous run of rows, paying the scratch setup once.
+   */
+  private readGridLines(tag: PointTag, startY: number, count: number): (GhosttyCell[] | null)[] {
+    const out = new Array<GhosttyCell[] | null>(Math.max(0, count));
+    if (count <= 0) return out;
+    const scratch = this.acquireGridScratch();
+    try {
+      for (let i = 0; i < count; i++) {
+        out[i] = this.readGridLineWith(scratch, tag, startY + i);
+      }
+    } finally {
+      this.releaseGridScratch(scratch);
+    }
+    return out;
+  }
+
+  private readGridLineWith(
+    s: ReturnType<GhosttyTerminal['acquireGridScratch']>,
+    tag: PointTag,
+    y: number
+  ): GhosttyCell[] | null {
+    const STYLE_SIZE = 72;
+    const { refPtr, cellPtr, u32Ptr, widePtr, stylePtr, palette } = s;
+
+    // Re-aim the point at this row rather than reallocating one per row.
+    new Uint8Array(this.memory.buffer, s.pointPtr, 24).fill(0);
+    {
+      const view = new DataView(this.memory.buffer);
+      view.setUint32(s.pointPtr + 0, tag, true);
+      view.setUint16(s.pointPtr + 8, 0, true);
+      view.setUint32(s.pointPtr + 12, y, true);
+      view.setUint32(refPtr, 12, true); // size field
+    }
+
+    if (this.exports.ghostty_terminal_grid_ref(this.handle, s.pointPtr, refPtr) !== 0) {
+      return null;
+    }
 
       const cells: GhosttyCell[] = new Array(this._cols);
-      const cellPtr = this.exports.ghostty_wasm_alloc_u8_array(8);
-      const u32Ptr = this.exports.ghostty_wasm_alloc_u8_array(4);
-      const widePtr = this.exports.ghostty_wasm_alloc_u8_array(4);
-      // Style is the 72-byte GhosttyStyle sized struct. Initialize the
-      // size discriminator once; the populator overwrites the rest.
-      const STYLE_SIZE = 72;
-      const stylePtr = this.exports.ghostty_wasm_alloc_u8_array(STYLE_SIZE);
-      new DataView(this.memory.buffer).setUint32(stylePtr, STYLE_SIZE, true);
-      try {
+      // Hoisted per row. Nothing in the loop allocates WASM memory, so the
+      // heap cannot grow underneath these and detach them.
+      const dv = this.dv;
+      const u8 = this.u8v;
+      dv.setUint32(stylePtr, STYLE_SIZE, true);
+      {
         for (let col = 0; col < this._cols; col++) {
           // Step along the row by mutating ref.x in place.
-          new DataView(this.memory.buffer).setUint16(refPtr + 8, col, true);
+          dv.setUint16(refPtr + 8, col, true);
           if (this.exports.ghostty_grid_ref_cell(refPtr, cellPtr) !== 0) {
             cells[col] = this.makeEmptyCell();
             continue;
           }
-          const memView = new DataView(this.memory.buffer);
-          const cellU64 = memView.getBigUint64(cellPtr, true);
+          const cellU64 = dv.getBigUint64(cellPtr, true);
 
-          // Codepoint.
-          this.exports.ghostty_cell_get(cellU64, CellData.CODEPOINT, u32Ptr);
-          const cp = new DataView(this.memory.buffer).getUint32(u32Ptr, true);
+          // Codepoint, width and hyperlink flag in one crossing rather than
+          // three. Keys and destinations were set up once in the scratch.
+          this.exports.ghostty_cell_get_multi(
+            cellU64,
+            3,
+            s.batchKeysPtr,
+            s.batchValsPtr,
+            s.batchWrittenPtr
+          );
+          const cp = dv.getUint32(s.batchOutPtr + 0, true);
 
           // Width: same NARROW/WIDE/SPACER mapping as getViewport.
-          this.exports.ghostty_cell_get(cellU64, CellData.WIDE, widePtr);
-          const wide = new DataView(this.memory.buffer).getUint32(widePtr, true);
+          const wide = dv.getUint32(s.batchOutPtr + 4, true);
           const width =
             wide === CellWide.WIDE
               ? 2
@@ -1593,13 +1794,12 @@ export class GhosttyTerminal {
           // Hyperlink presence as 0/1 — same approximation getViewport
           // uses (link-detector identifies actual links by URI +
           // position range; the renderer just needs the indicator).
-          this.exports.ghostty_cell_get(cellU64, CellData.HAS_HYPERLINK, widePtr);
-          const hasHyperlink = new DataView(this.memory.buffer).getUint8(widePtr) !== 0;
+          const hasHyperlink = dv.getUint8(s.batchOutPtr + 8) !== 0;
 
           // Style: per-position via grid_ref_style (not via cell —
           // styles aren't stored in the cell value, they're attached
           // to the row's pin position).
-          new DataView(this.memory.buffer).setUint32(stylePtr, STYLE_SIZE, true);
+          dv.setUint32(stylePtr, STYLE_SIZE, true);
           const styleOk = this.exports.ghostty_grid_ref_style(refPtr, stylePtr) === 0;
 
           const cell = this.makeEmptyCell();
@@ -1608,18 +1808,18 @@ export class GhosttyTerminal {
           cell.hyperlink_id = hasHyperlink ? 1 : 0;
 
           if (styleOk) {
-            const u8 = new Uint8Array(this.memory.buffer, stylePtr, STYLE_SIZE);
-            const v = new DataView(this.memory.buffer);
-            // Flag bytes 56..63; underline (i32) at 64.
+            // Flag bytes 56..63; underline (i32) at 64. Indices are absolute
+            // now that the Uint8Array spans the whole heap rather than a
+            // window starting at stylePtr.
             let f = 0;
-            if (u8[56]) f |= CellFlags.BOLD;
-            if (u8[57]) f |= CellFlags.ITALIC;
-            if (u8[58]) f |= CellFlags.FAINT;
-            if (u8[59]) f |= CellFlags.BLINK;
-            if (u8[60]) f |= CellFlags.INVERSE;
-            if (u8[61]) f |= CellFlags.INVISIBLE;
-            if (u8[62]) f |= CellFlags.STRIKETHROUGH;
-            if (v.getInt32(stylePtr + 64, true) !== 0) f |= CellFlags.UNDERLINE;
+            if (u8[stylePtr + 56]) f |= CellFlags.BOLD;
+            if (u8[stylePtr + 57]) f |= CellFlags.ITALIC;
+            if (u8[stylePtr + 58]) f |= CellFlags.FAINT;
+            if (u8[stylePtr + 59]) f |= CellFlags.BLINK;
+            if (u8[stylePtr + 60]) f |= CellFlags.INVERSE;
+            if (u8[stylePtr + 61]) f |= CellFlags.INVISIBLE;
+            if (u8[stylePtr + 62]) f |= CellFlags.STRIKETHROUGH;
+            if (dv.getInt32(stylePtr + 64, true) !== 0) f |= CellFlags.UNDERLINE;
             cell.flags = f;
 
             // fg_color at offset 8, bg_color at offset 24.
@@ -1632,19 +1832,10 @@ export class GhosttyTerminal {
 
           cells[col] = cell;
         }
-      } finally {
-        this.exports.ghostty_wasm_free_u8_array(cellPtr, 8);
-        this.exports.ghostty_wasm_free_u8_array(u32Ptr, 4);
-        this.exports.ghostty_wasm_free_u8_array(widePtr, 4);
-        this.exports.ghostty_wasm_free_u8_array(stylePtr, STYLE_SIZE);
-        this.exports.ghostty_wasm_free_u8_array(palettePtr, PAL_SIZE);
       }
       return cells;
-    } finally {
-      this.exports.ghostty_wasm_free_u8_array(pointPtr, 24);
-      this.exports.ghostty_wasm_free_u8_array(refPtr, 12);
-    }
   }
+
 
   /**
    * Decode a GhosttyStyleColor (16 bytes at colorPtr — tag@0:u32,
@@ -1659,7 +1850,7 @@ export class GhosttyTerminal {
     cell: GhosttyCell,
     isFg: boolean
   ): void {
-    const view = new DataView(this.memory.buffer);
+    const view = this.dv;
     const tag = view.getUint32(colorPtr + 0, true);
     let r = 0;
     let g = 0;
@@ -1727,6 +1918,35 @@ export class GhosttyTerminal {
       this.exports.ghostty_wasm_free_u8_array(pointPtr, 24);
       this.exports.ghostty_wasm_free_u8_array(refPtr, 12);
     }
+  }
+
+  /**
+   * DataView / Uint8Array over the WASM heap, reused rather than rebuilt.
+   *
+   * The cell loops created a fresh view for almost every field read — six
+   * typed-array allocations per cell, so roughly twenty thousand objects per
+   * viewport read, every frame. They were rebuilt that eagerly because growing
+   * the WASM memory detaches existing views. Comparing buffer identity catches
+   * exactly that case without paying an allocation per read.
+   */
+  private viewCacheBuffer?: ArrayBufferLike;
+  private viewCacheDV?: DataView;
+  private viewCacheU8?: Uint8Array;
+
+  private refreshHeapViews(): void {
+    this.viewCacheBuffer = this.memory.buffer;
+    this.viewCacheDV = new DataView(this.memory.buffer);
+    this.viewCacheU8 = new Uint8Array(this.memory.buffer);
+  }
+
+  private get dv(): DataView {
+    if (this.viewCacheBuffer !== this.memory.buffer) this.refreshHeapViews();
+    return this.viewCacheDV as DataView;
+  }
+
+  private get u8v(): Uint8Array {
+    if (this.viewCacheBuffer !== this.memory.buffer) this.refreshHeapViews();
+    return this.viewCacheU8 as Uint8Array;
   }
 
   private allocPoint(tag: PointTag, x: number, y: number): number {

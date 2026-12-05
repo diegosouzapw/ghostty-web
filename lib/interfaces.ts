@@ -32,6 +32,17 @@ export interface ITerminalOptions {
    */
   preserveScrollOnWrite?: boolean;
 
+  // Renderer optimisations. Both default to true; turn one off to isolate it
+  // when chasing a rendering artefact or measuring its contribution.
+  //
+  /** Cache rasterised glyphs and composite with drawImage instead of fillText. */
+  glyphAtlas?: boolean;
+  /**
+   * When the viewport scrolls, move the pixels that are already correct with a
+   * single blit and repaint only the newly exposed rows.
+   */
+  scrollBlit?: boolean;
+
   // Emit terminal-generated responses through onData (default: true)
   //
   // Some host applications answer terminal queries at the PTY boundary instead
@@ -51,6 +62,12 @@ export interface ITheme {
   cursorAccent?: string;
   selectionBackground?: string;
   selectionForeground?: string;
+
+  // Scrollback scrollbar. Both accept any CSS color (including rgba) so the
+  // alpha can be tuned per theme. The renderer applies the fade-in/out and
+  // idle dimming on top via globalAlpha, so these are the base colors.
+  scrollbarThumb?: string;
+  scrollbarTrack?: string;
 
   // ANSI colors (0-15)
   black?: string;

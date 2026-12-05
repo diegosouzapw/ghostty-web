@@ -86,6 +86,8 @@ export class TerminalCore implements IDisposable {
       focusOnOpen: options.focusOnOpen ?? true,
       preserveScrollOnWrite: options.preserveScrollOnWrite ?? false,
       emitTerminalResponses: options.emitTerminalResponses ?? true,
+      glyphAtlas: options.glyphAtlas ?? true,
+      scrollBlit: options.scrollBlit ?? true,
     };
 
     (this.options as any) = new Proxy(baseOptions, {
@@ -293,6 +295,11 @@ export class TerminalCore implements IDisposable {
   public getScrollbackLine(offset: number): GhosttyCell[] | null {
     if (!this.wasmTerm) return null;
     return this.wasmTerm.getScrollbackLine(offset);
+  }
+
+  public getScrollbackLines(startOffset: number, count: number): (GhosttyCell[] | null)[] {
+    if (!this.wasmTerm) return new Array(Math.max(0, count)).fill(null);
+    return this.wasmTerm.getScrollbackLines(startOffset, count);
   }
 
   getMode(mode: number, isAnsi: boolean = false): boolean {
